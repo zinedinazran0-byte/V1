@@ -1,0 +1,110 @@
+name: Render Batch 3 (12-Way Parallel 1080p60)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  render-chunk:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        chunk: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip Studio Bundle
+        run: |
+          ls -la
+          unzip -q -o *.zip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            noir-studio/node_modules
+            ~/.cache/remotion
+          key: remotion-b3-v2-${{ runner.os }}-${{ hashFiles('noir-studio/package-lock.json') }}
+      - name: Install FFmpeg, Chrome libs (Ubuntu 24.04 safe) & OpenCV
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libnss3 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libpango-1.0-0 libcairo2 || true
+          sudo apt-get install -y -qq libasound2t64 libatk1.0-0t64 libatk-bridge2.0-0t64 libcups2t64 || sudo apt-get install -y -qq libasound2 libatk1.0-0 libatk-bridge2.0-0 libcups2 || true
+          pip install -q numpy opencv-python-headless
+      - name: Install Studio deps & Chromium
+        working-directory: noir-studio
+        run: |
+          if [ ! -d node_modules ]; then
+            npm install --no-audit --no-fund --legacy-peer-deps
+          fi
+          npx remotion browser ensure
+      - name: Render Chunk ${{ matrix.chunk }}/12 to 1080p60
+        working-directory: noir-studio
+        env:
+          CHUNK: ${{ matrix.chunk }}
+        run: |
+          mkdir -p out
+          python3 - << 'PYEOF'
+          import os, subprocess
+          chunk = int(os.environ["CHUNK"])
+          total_chunks = 12
+          total_frames = 3510
+          f_start = (total_frames * chunk) // total_chunks
+          f_end = ((total_frames * (chunk + 1)) // total_chunks) - 1
+          tag = f"{chunk:02d}"
+          subprocess.run([
+              "npx", "remotion", "render", "src/index.ts", "Batch3Turbo720", f"out/raw_{tag}.mp4",
+              f"--frames={f_start}-{f_end}",
+              "--codec=h264", "--pixel-format=yuv420p", "--x264-preset=ultrafast", "--crf=18",
+              "--image-format=jpeg", "--jpeg-quality=84", "--gl=swangle", "--concurrency=4",
+              '--props={"showCaptions":false,"audio":false,"fastMode":true}',
+          ], check=True)
+          subprocess.run([
+              "python3", "-u", "scripts/upscale_60fps_gpu.py",
+              "--input", f"out/raw_{tag}.mp4",
+              "--output", f"out/chunk_{tag}.mp4",
+              "--width", "1280", "--height", "720",
+          ], check=True)
+          PYEOF
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.chunk }}
+          path: noir-studio/out/chunk_*.mp4
+          retention-days: 1
+
+  stitch-and-mux:
+    needs: render-chunk
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: unzip -q -o *.zip
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          pip install -q numpy
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: chunk-*
+          path: noir-studio/out/chunks
+          merge-multiple: true
+      - name: Synthesize VO-Stripped Audio & Stitch 1080p60
+        working-directory: noir-studio
+        run: |
+          python3 scripts/mix_b3_sound.py
+          (cd out/chunks && ls -1 chunk_*.mp4 | sort | sed "s|^|file '|; s|$|'|" > concat.txt)
+          ffmpeg -y -hide_banner -loglevel warning \
+            -f concat -safe 0 -i out/chunks/concat.txt \
+            -i public/audio/batch3_sound_design_no_vo.wav \
+            -map 0:v:0 -map 1:a:0 \
+            -c:v copy -c:a aac -b:a 192k -ar 48000 -ac 2 \
+            -movflags +faststart -shortest out/batch3_1080p60_no_vo.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Batch3-1080p60-NO-VO
+          path: noir-studio/out/batch3_1080p60_no_vo.mp4
+          retention-days: 7
