@@ -1,7 +1,16 @@
-name: Render Spotlight Noir (12-Way Parallel 1080p60)
+name: Render Spotlight Noir (Auto-Detect 12-Way 1080p60)
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "Render mode (both output TRUE 1920x1080 @ 60fps)"
+        required: true
+        default: "turbo_1080p60"
+        type: choice
+        options:
+          - turbo_1080p60
+          - native_1080p60
 
 jobs:
   render-chunk:
@@ -11,114 +20,170 @@ jobs:
       matrix:
         chunk: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     steps:
-      - uses: actions/checkout@v4
-      - name: Unzip Studio Bundle
-        run: unzip -q -o *.zip
-      - uses: actions/setup-node@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Unpack latest studio zip
+        run: |
+          set -e
+          ZIP_FILE=$(ls -1 batch*_studio.zip *.zip 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$ZIP_FILE" ]; then
+            echo "ERROR: No studio .zip found in repository root!"
+            ls -la
+            exit 1
+          fi
+          echo "Unpacking $ZIP_FILE..."
+          unzip -q -o "$ZIP_FILE"
+          cat noir-studio/batch_config.json
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
         with:
           node-version: "20"
-      - uses: actions/setup-python@v5
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - uses: actions/cache@v4
+
+      - name: Cache Remotion Chromium & node_modules
+        uses: actions/cache@v4
         with:
           path: |
             noir-studio/node_modules
             ~/.cache/remotion
-          key: remotion-noir-v3-${{ runner.os }}-${{ hashFiles('noir-studio/package-lock.json') }}
-      - name: Install FFmpeg, Chrome libs (Ubuntu 24.04 safe) & OpenCV
+          key: remotion-v3-${{ runner.os }}-${{ hashFiles('noir-studio/package.json') }}
+
+      - name: Install system deps (Ubuntu 24.04 & 22.04 safe)
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg libnss3 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libpango-1.0-0 libcairo2 || true
           sudo apt-get install -y -qq libasound2t64 libatk1.0-0t64 libatk-bridge2.0-0t64 libcups2t64 || sudo apt-get install -y -qq libasound2 libatk1.0-0 libatk-bridge2.0-0 libcups2 || true
           pip install -q numpy opencv-python-headless
-      - name: Install Studio deps & Chromium
+
+      - name: Install Studio dependencies & Chromium
         working-directory: noir-studio
         run: |
           if [ ! -d node_modules ]; then
             npm install --no-audit --no-fund --legacy-peer-deps
           fi
           npx remotion browser ensure
+
       - name: Render Chunk ${{ matrix.chunk }}/12 to 1080p60
         working-directory: noir-studio
         env:
+          MODE: ${{ inputs.mode }}
           CHUNK: ${{ matrix.chunk }}
+          TOTAL_CHUNKS: "12"
         run: |
           mkdir -p out
           python3 - << 'PYEOF'
           import json, os, subprocess
-          with open("batch_config.json") as f:
-              cfg = json.load(f)
+
+          cfg = json.load(open("batch_config.json"))
+          mode = os.environ["MODE"]
           chunk = int(os.environ["CHUNK"])
-          total_chunks = 12
-          total_frames = int(cfg["total_frames"])
+          total_chunks = int(os.environ["TOTAL_CHUNKS"])
+
+          is_turbo = (mode == "turbo_1080p60")
+          comp = cfg["comp_turbo"] if is_turbo else cfg["comp_native"]
+          total_frames = int(cfg["frames_30"] if is_turbo else cfg["frames_60"])
+
           f_start = (total_frames * chunk) // total_chunks
           f_end = ((total_frames * (chunk + 1)) // total_chunks) - 1
-          tag = f"{chunk:02d}"
-          subprocess.run([
-              "npx", "remotion", "render", "src/index.ts", cfg["comp"], f"out/raw_{tag}.mp4",
+
+          chunk_tag = f"{chunk:02d}"
+          raw_mp4 = f"out/raw_{chunk_tag}.mp4"
+          final_chunk = f"out/chunk_{chunk_tag}.mp4"
+
+          props = json.dumps({"showCaptions": False, "audio": False, "fastMode": True})
+          cmd = [
+              "npx", "remotion", "render", "src/index.ts", comp, raw_mp4,
               f"--frames={f_start}-{f_end}",
-              "--codec=h264", "--pixel-format=yuv420p", "--x264-preset=ultrafast", "--crf=18",
-              "--image-format=jpeg", "--jpeg-quality=84", "--gl=swangle", "--concurrency=4",
-              '--props={"showCaptions":false,"audio":false,"fastMode":true}',
-          ], check=True)
-          subprocess.run([
-              "python3", "-u", "scripts/upscale_60fps_gpu.py",
-              "--input", f"out/raw_{tag}.mp4",
-              "--output", f"out/chunk_{tag}.mp4",
-              "--width", "1280", "--height", "720",
-          ], check=True)
+              f"--props={props}",
+              "--gl=swangle", f"--concurrency={os.cpu_count() or 2}", "--crf=18",
+          ]
+          subprocess.run(cmd, check=True)
+
+          if is_turbo:
+              subprocess.run([
+                  "python3", "scripts/upscale_60fps_gpu.py",
+                  "--input", raw_mp4, "--output", final_chunk,
+              ], check=True)
+          else:
+              subprocess.run([
+                  "ffmpeg", "-y", "-i", raw_mp4,
+                  "-vf", "noise=alls=3:allf=t",
+                  "-c:v", "libx264", "-preset", "veryfast", "-crf", "16",
+                  "-pix_fmt", "yuv420p", "-video_track_timescale", "60000",
+                  final_chunk,
+              ], check=True)
           PYEOF
-      - uses: actions/upload-artifact@v4
+
+      - name: Upload chunk ${{ matrix.chunk }}
+        uses: actions/upload-artifact@v4
         with:
           name: chunk-${{ matrix.chunk }}
           path: noir-studio/out/chunk_*.mp4
           retention-days: 1
 
-  stitch-and-mux:
+  merge-master:
     needs: render-chunk
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - run: unzip -q -o *.zip
-      - uses: actions/setup-python@v5
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Unpack latest studio zip
+        run: |
+          set -e
+          ZIP_FILE=$(ls -1 batch*_studio.zip *.zip 2>/dev/null | sort -V | tail -n 1 || true)
+          unzip -q -o "$ZIP_FILE"
+
+      - name: Download all 12 chunks
+        uses: actions/download-artifact@v4
+        with:
+          path: chunks_all
+          merge-multiple: true
+
+      - name: Setup Python 3.11 & Audio deps
+        uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: |
+
+      - name: Synthesize VO-stripped Sound Design & Stitch Master 1080p60 MP4
+        run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
           pip install -q numpy
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: chunk-*
-          path: noir-studio/out/chunks
-          merge-multiple: true
-      - name: Synthesize VO-Stripped Audio & Stitch 1080p60
-        working-directory: noir-studio
-        run: |
           python3 - << 'PYEOF'
-          import json, os, subprocess
-          with open("batch_config.json") as f:
-              cfg = json.load(f)
-          subprocess.run(["python3", cfg["mix_script"]], check=True)
-          chunks = sorted([fn for fn in os.listdir("out/chunks") if fn.startswith("chunk_") and fn.endswith(".mp4")])
-          with open("out/chunks/concat.txt", "w") as cf:
+          import json, os, subprocess, glob
+
+          cfg = json.load(open("noir-studio/batch_config.json"))
+          subprocess.run(["python3", os.path.join("noir-studio", cfg["mix_script"])], check=True)
+
+          chunks = sorted(glob.glob("chunks_all/chunk_*.mp4"))
+          assert len(chunks) == 12, f"Expected 12 chunks, got {len(chunks)}"
+          with open("concat.txt", "w") as f:
               for c in chunks:
-                  cf.write(f"file '{c}'\n")
-          out_mp4 = os.path.join("out", cfg["out_mp4"])
+                  f.write(f"file '{os.path.abspath(c)}'\n")
+
+          out_mp4 = cfg["output_mp4"]
+          audio_wav = os.path.join("noir-studio", cfg["audio_wav"])
           subprocess.run([
-              "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
-              "-f", "concat", "-safe", "0", "-i", "out/chunks/concat.txt",
-              "-i", cfg["audio_wav"],
+              "ffmpeg", "-y",
+              "-f", "concat", "-safe", "0", "-i", "concat.txt",
+              "-i", audio_wav,
               "-map", "0:v:0", "-map", "1:a:0",
-              "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
-              "-movflags", "+faststart", "-shortest", out_mp4,
+              "-c:v", "copy", "-c:a", "aac", "-b:a", "320k",
+              "-shortest", "-movflags", "+faststart",
+              out_mp4,
           ], check=True)
-          with open(os.environ["GITHUB_ENV"], "a") as ef:
-              ef.write(f"ARTIFACT_NAME={cfg['artifact']}\n")
-              ef.write(f"OUT_MP4=noir-studio/{out_mp4}\n")
+          subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=width,height,r_frame_rate,codec_name:format=duration", "-of", "default=nw=1", out_mp4], check=True)
           PYEOF
-      - uses: actions/upload-artifact@v4
+
+      - name: Upload Final 1080p60 Master MP4
+        uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.ARTIFACT_NAME }}
-          path: ${{ env.OUT_MP4 }}
+          name: spotlight-noir-final-1080p60
+          path: "*_1080p60_no_vo.mp4"
           retention-days: 7
