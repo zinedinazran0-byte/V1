@@ -1,4 +1,4 @@
-name: Render Batch 3 (12-Way Parallel 1080p60)
+name: Render Spotlight Noir (12-Way Parallel 1080p60)
 
 on:
   workflow_dispatch:
@@ -13,9 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Unzip Studio Bundle
-        run: |
-          ls -la
-          unzip -q -o *.zip
+        run: unzip -q -o *.zip
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
@@ -27,7 +25,7 @@ jobs:
           path: |
             noir-studio/node_modules
             ~/.cache/remotion
-          key: remotion-b3-v2-${{ runner.os }}-${{ hashFiles('noir-studio/package-lock.json') }}
+          key: remotion-noir-v3-${{ runner.os }}-${{ hashFiles('noir-studio/package-lock.json') }}
       - name: Install FFmpeg, Chrome libs (Ubuntu 24.04 safe) & OpenCV
         run: |
           sudo apt-get update -qq
@@ -48,15 +46,17 @@ jobs:
         run: |
           mkdir -p out
           python3 - << 'PYEOF'
-          import os, subprocess
+          import json, os, subprocess
+          with open("batch_config.json") as f:
+              cfg = json.load(f)
           chunk = int(os.environ["CHUNK"])
           total_chunks = 12
-          total_frames = 3510
+          total_frames = int(cfg["total_frames"])
           f_start = (total_frames * chunk) // total_chunks
           f_end = ((total_frames * (chunk + 1)) // total_chunks) - 1
           tag = f"{chunk:02d}"
           subprocess.run([
-              "npx", "remotion", "render", "src/index.ts", "Batch3Turbo720", f"out/raw_{tag}.mp4",
+              "npx", "remotion", "render", "src/index.ts", cfg["comp"], f"out/raw_{tag}.mp4",
               f"--frames={f_start}-{f_end}",
               "--codec=h264", "--pixel-format=yuv420p", "--x264-preset=ultrafast", "--crf=18",
               "--image-format=jpeg", "--jpeg-quality=84", "--gl=swangle", "--concurrency=4",
@@ -95,16 +95,30 @@ jobs:
       - name: Synthesize VO-Stripped Audio & Stitch 1080p60
         working-directory: noir-studio
         run: |
-          python3 scripts/mix_b3_sound.py
-          (cd out/chunks && ls -1 chunk_*.mp4 | sort | sed "s|^|file '|; s|$|'|" > concat.txt)
-          ffmpeg -y -hide_banner -loglevel warning \
-            -f concat -safe 0 -i out/chunks/concat.txt \
-            -i public/audio/batch3_sound_design_no_vo.wav \
-            -map 0:v:0 -map 1:a:0 \
-            -c:v copy -c:a aac -b:a 192k -ar 48000 -ac 2 \
-            -movflags +faststart -shortest out/batch3_1080p60_no_vo.mp4
+          python3 - << 'PYEOF'
+          import json, os, subprocess
+          with open("batch_config.json") as f:
+              cfg = json.load(f)
+          subprocess.run(["python3", cfg["mix_script"]], check=True)
+          chunks = sorted([fn for fn in os.listdir("out/chunks") if fn.startswith("chunk_") and fn.endswith(".mp4")])
+          with open("out/chunks/concat.txt", "w") as cf:
+              for c in chunks:
+                  cf.write(f"file '{c}'\n")
+          out_mp4 = os.path.join("out", cfg["out_mp4"])
+          subprocess.run([
+              "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
+              "-f", "concat", "-safe", "0", "-i", "out/chunks/concat.txt",
+              "-i", cfg["audio_wav"],
+              "-map", "0:v:0", "-map", "1:a:0",
+              "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+              "-movflags", "+faststart", "-shortest", out_mp4,
+          ], check=True)
+          with open(os.environ["GITHUB_ENV"], "a") as ef:
+              ef.write(f"ARTIFACT_NAME={cfg['artifact']}\n")
+              ef.write(f"OUT_MP4=noir-studio/{out_mp4}\n")
+          PYEOF
       - uses: actions/upload-artifact@v4
         with:
-          name: Batch3-1080p60-NO-VO
-          path: noir-studio/out/batch3_1080p60_no_vo.mp4
+          name: ${{ env.ARTIFACT_NAME }}
+          path: ${{ env.OUT_MP4 }}
           retention-days: 7
