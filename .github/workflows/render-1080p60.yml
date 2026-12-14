@@ -1,0 +1,192 @@
+name: Render Solara 1080p60 (12-Way Parallel)
+
+on:
+  workflow_dispatch:
+    inputs:
+      batch_zip:
+        description: "Optional zip filename in repo root (auto-detects newest *.zip if blank)"
+        required: false
+        default: ""
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      batch_id: ${{ steps.cfg.outputs.batch_id }}
+      composition_id: ${{ steps.cfg.outputs.composition_id }}
+      total_frames: ${{ steps.cfg.outputs.total_frames }}
+      audio_file: ${{ steps.cfg.outputs.audio_file }}
+      fast_mode: ${{ steps.cfg.outputs.fast_mode }}
+      zip_name: ${{ steps.cfg.outputs.zip_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack newest zip & read batch_config.json
+        id: cfg
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP="${{ github.event.inputs.batch_zip }}"
+          if [ -z "$ZIP" ]; then
+            ZIP=$(ls -1t *.zip 2>/dev/null | head -n 1 || true)
+          fi
+          if [ -z "$ZIP" ] || [ ! -f "$ZIP" ]; then
+            echo "::error::No .zip file found in repository root. Upload solara_b1_studio.zip to the repo root first."
+            exit 1
+          fi
+          echo "Using zip: $ZIP"
+          unzip -q -o "$ZIP" -x ".github/*"
+          if [ ! -f "batch_config.json" ]; then
+            echo "::error::batch_config.json not found inside $ZIP"
+            exit 1
+          fi
+          python3 - << 'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          with open("batch_config.json", "r", encoding="utf-8") as f:
+              c = json.load(f)
+          print(f"batch_id={c['batch_id']}")
+          print(f"composition_id={c['composition_id']}")
+          print(f"total_frames={c['total_frames']}")
+          print(f"audio_file={c['audio_file']}")
+          print(f"fast_mode={str(c.get('fast_mode', True)).lower()}")
+          PY
+          echo "zip_name=$ZIP" >> "$GITHUB_OUTPUT"
+
+  render_chunk:
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        chunk: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack batch zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          unzip -q -o "${{ needs.prepare.outputs.zip_name }}" -x ".github/*"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Ubuntu 24.04 Chrome, FFmpeg & OpenCV (t64-safe)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg \
+            libnss3 libatk1.0-0t64 libatk-bridge2.0-0t64 libcups2t64 libdrm2 \
+            libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 \
+            libgbm1 libasound2t64 libpango-1.0-0 libcairo2 || \
+          sudo apt-get install -y -qq ffmpeg \
+            libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 \
+            libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 \
+            libgbm1 libasound2 libpango-1.0-0 libcairo2
+          pip install -q numpy opencv-python-headless
+
+      - name: Install Studio dependencies & Chromium
+        run: |
+          set -euo pipefail
+          npm install --no-audit --no-fund --legacy-peer-deps
+          npx remotion browser ensure
+
+      - name: Render 720p30 chunk ${{ matrix.chunk }}/12 -> Seamless 1080p60
+        shell: bash
+        env:
+          COMP: ${{ needs.prepare.outputs.composition_id }}
+          TOTAL_FRAMES: ${{ needs.prepare.outputs.total_frames }}
+          FAST_MODE: ${{ needs.prepare.outputs.fast_mode }}
+          CHUNK: ${{ matrix.chunk }}
+        run: |
+          set -euo pipefail
+          mkdir -p out_chunks
+          python3 - << 'PYEOF'
+          import os, subprocess
+
+          comp = os.environ["COMP"]
+          total_frames = int(os.environ["TOTAL_FRAMES"])
+          fast_mode = os.environ["FAST_MODE"]
+          chunk = int(os.environ["CHUNK"])
+          total_chunks = 12
+
+          f_start = (total_frames * chunk) // total_chunks
+          f_end = ((total_frames * (chunk + 1)) // total_chunks) - 1
+          has_lookahead = (chunk < total_chunks - 1) and (f_end + 1 < total_frames)
+          render_end = f_end + 1 if has_lookahead else f_end
+
+          tag = f"{chunk:02d}"
+          raw_mp4 = f"out_chunks/raw_{tag}.mp4"
+          final_chunk = f"out_chunks/chunk_{tag}.mp4"
+          props = f'{{"showCaptions":false,"audio":false,"fastMode":{fast_mode}}}'
+
+          print(f"Rendering chunk {chunk}/12: frames {f_start}-{render_end} (lookahead={has_lookahead})")
+          subprocess.run([
+              "npx", "remotion", "render", "src/index.ts", comp, raw_mp4,
+              f"--frames={f_start}-{render_end}",
+              "--codec=h264", "--pixel-format=yuv420p", "--x264-preset=ultrafast", "--crf=18",
+              "--image-format=jpeg", "--jpeg-quality=84", "--gl=swangle", "--concurrency=4",
+              "--muted", f"--props={props}",
+          ], check=True)
+
+          up_cmd = [
+              "python3", "-u", "scripts/upscale_60fps_gpu.py",
+              "--input", raw_mp4, "--output", final_chunk, "--width", "1280", "--height", "720",
+          ]
+          if has_lookahead:
+              up_cmd.append("--drop-last-pair")
+          subprocess.run(up_cmd, check=True)
+          PYEOF
+
+      - name: Upload 1080p60 chunk ${{ matrix.chunk }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.chunk }}
+          path: out_chunks/chunk_*.mp4
+          retention-days: 1
+
+  stitch_and_mux:
+    needs: [prepare, render_chunk]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack batch zip (for VO-stripped audio)
+        shell: bash
+        run: |
+          set -euo pipefail
+          unzip -q -o "${{ needs.prepare.outputs.zip_name }}" -x ".github/*"
+
+      - name: Download all 12 chunks
+        uses: actions/download-artifact@v4
+        with:
+          path: all_chunks
+          pattern: chunk-*
+          merge-multiple: true
+
+      - name: Stitch 12 chunks & mux VO-stripped -14 LUFS 48kHz audio
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          ls -1 all_chunks/chunk_*.mp4 | sort | sed "s|^|file '$(pwd)/|" | sed "s|$|'|" > concat.txt
+          cat concat.txt
+          OUT="${{ needs.prepare.outputs.batch_id }}_1080p60_no_vo.mp4"
+          AUDIO="${{ needs.prepare.outputs.audio_file }}"
+          ffmpeg -y -hide_banner -loglevel warning \
+            -f concat -safe 0 -i concat.txt -i "$AUDIO" \
+            -map 0:v:0 -map 1:a:0 \
+            -c:v copy -c:a aac -b:a 320k -ar 48000 -ac 2 \
+            -movflags +faststart -shortest "$OUT"
+          ffprobe -v error -show_entries format=duration,size:stream=codec_type,codec_name,width,height,r_frame_rate,sample_rate,channels -of default=noprint_wrappers=1 "$OUT"
+
+      - name: Upload Final 1080p60 Master (VO-Stripped)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ needs.prepare.outputs.batch_id }}-1080p60-master
+          path: "${{ needs.prepare.outputs.batch_id }}_1080p60_no_vo.mp4"
+          retention-days: 7
