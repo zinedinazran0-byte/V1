@@ -20,6 +20,8 @@ jobs:
       zip_name: ${{ steps.cfg.outputs.zip_name }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Unpack newest zip & read batch_config.json
         id: cfg
         shell: bash
@@ -27,6 +29,9 @@ jobs:
           set -euo pipefail
           ZIP="${{ github.event.inputs.batch_zip }}"
           if [ -z "$ZIP" ]; then
+            ZIP=$(git log -n 1 --diff-filter=AM --name-only --pretty=format: -- '*.zip' | head -n 1 || true)
+          fi
+          if [ -z "$ZIP" ] || [ ! -f "$ZIP" ]; then
             ZIP=$(ls -1t *.zip 2>/dev/null | head -n 1 || true)
           fi
           if [ -z "$ZIP" ] || [ ! -f "$ZIP" ]; then
@@ -75,13 +80,15 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install dependencies
+      - name: Install system libs, Studio deps & Chromium
         shell: bash
         run: |
           set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libpango-1.0-0 libcairo2
+          pip install -q numpy opencv-python-headless
           npm install --no-audit --no-fund --legacy-peer-deps
           npx remotion browser ensure
-          pip install -q numpy opencv-python-headless
 
       - name: Render 720p30 chunk & upscale to 1080p60
         shell: bash
@@ -93,20 +100,16 @@ jobs:
           COMP="${{ needs.prepare.outputs.composition_id }}"
           FAST_MODE="${{ needs.prepare.outputs.fast_mode }}"
 
-          CHUNK_SIZE=$(( (TOTAL + 11) / 12 ))
-          F_START=$(( CHUNK * CHUNK_SIZE ))
-          F_END=$(( F_START + CHUNK_SIZE - 1 ))
-          if [ "$F_END" -ge "$TOTAL" ]; then
-            F_END=$(( TOTAL - 1 ))
-          fi
-
+          F_START=$(( (TOTAL * CHUNK) / 12 ))
+          F_END=$(( (TOTAL * (CHUNK + 1)) / 12 - 1 ))
           printf -v PAD "%02d" "$CHUNK"
+
           if [ "$F_START" -gt "$F_END" ]; then
             echo "Chunk $PAD empty; skipping."
             exit 0
           fi
 
-          if [ "$F_END" -lt $(( TOTAL - 1 )) ]; then
+          if [ "$CHUNK" -lt 11 ] && [ $(( F_END + 1 )) -lt "$TOTAL" ]; then
             RENDER_END=$(( F_END + 1 ))
             DROP_FLAG="--drop-last-pair"
           else
@@ -144,10 +147,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Unpack audio from batch zip
+      - name: Install FFmpeg & unpack audio
         shell: bash
         run: |
           set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
           unzip -q -o "${{ needs.prepare.outputs.zip_name }}" -x ".github/*"
 
       - name: Download all rendered chunks
@@ -165,10 +169,10 @@ jobs:
           AUDIO_FILE="${{ needs.prepare.outputs.audio_file }}"
           OUT_MP4="${BATCH_ID}_1080p60_no_vo.mp4"
 
-          ls -1 out_chunks/chunk_*.mp4 | sort | awk '{print "file \x27" $0 "\x27"}' > list.txt
-          cat list.txt
+          (cd out_chunks && ls -1 chunk_*.mp4 | sort | sed "s|^|file '|; s|$|'|" > list.txt && cat list.txt)
 
-          ffmpeg -y -f concat -safe 0 -i list.txt \
+          ffmpeg -y -hide_banner -loglevel warning \
+            -f concat -safe 0 -i out_chunks/list.txt \
             -i "$AUDIO_FILE" \
             -map 0:v:0 -map 1:a:0 \
             -c:v copy -c:a aac -b:a 320k -ar 48000 -ac 2 \
